@@ -17,11 +17,11 @@ services:
     build: .
     environment:
       DATABASE_URL: postgres://raventrace:${API_DB_PASSWORD}@db:5432/raventrace
-      PUBLIC_ORIGIN:
-      OIDC_ISSUER:
-      OIDC_CLIENT_ID:
-      OIDC_CLIENT_SECRET:
-      OIDC_SUBJECT:
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_SUBJECT: ${OIDC_SUBJECT:-}
       MAX_EVENTS:
       MAX_ENCODED_BYTES:
       MAX_DECODED_BYTES:

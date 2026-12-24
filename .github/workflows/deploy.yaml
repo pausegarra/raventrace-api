@@ -1,0 +1,121 @@
+name: Verify and deploy
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/pausegarra/raventrace-api
+  HELM_RELEASE: ${{ vars.HELM_RELEASE || 'raventrace-api' }}
+  HELM_NAMESPACE: ${{ vars.HELM_NAMESPACE || 'main' }}
+  HELM_CHART_PATH: ${{ vars.HELM_CHART_PATH || 'helm-charts/charts/workload' }}
+  HELM_VALUES_FILE: ${{ vars.HELM_VALUES_FILE || 'k3s/values.yaml' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: ./scripts/test.sh
+      - name: Validate container build
+        if: github.ref_type != 'tag'
+        run: docker build -t "$IMAGE:ci" .
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: pausegarra/helm-charts
+          ref: 094bd094c44012901d407ff779fbd9e772d8f88f
+          path: helm-charts
+          persist-credentials: false
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: v3.18.3
+      - name: Validate deployment
+        run: |
+          helm lint "$HELM_CHART_PATH" -f "$HELM_VALUES_FILE"
+          helm template "$HELM_RELEASE" "$HELM_CHART_PATH" -n "$HELM_NAMESPACE" \
+            -f "$HELM_VALUES_FILE" --set-string image.repository="$IMAGE",image.tag=ci >/dev/null
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: docker build -t "$IMAGE:$GITHUB_REF_NAME" .
+      - name: Publish to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$GITHUB_REF_NAME"
+
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: pausegarra/helm-charts
+          ref: 094bd094c44012901d407ff779fbd9e772d8f88f
+          path: helm-charts
+          persist-credentials: false
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: v3.18.3
+      - uses: azure/setup-kubectl@776406bce94f63e41d621b960d78ee25c8b76ede # v4
+      - name: Configure cluster access
+        env:
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "${KUBECONFIG_B64:?Missing KUBECONFIG_B64}" | base64 --decode > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+      - name: Configure API credentials
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+          OIDC_CLIENT_ID: ${{ vars.OIDC_CLIENT_ID || 'raventrace' }}
+          OIDC_CLIENT_SECRET: ${{ secrets.OIDC_CLIENT_SECRET }}
+          OIDC_SUBJECT: ${{ secrets.OIDC_SUBJECT }}
+        run: |
+          set -euo pipefail
+          for key in DATABASE_URL OIDC_ISSUER OIDC_CLIENT_ID OIDC_CLIENT_SECRET OIDC_SUBJECT; do
+            [[ -n "${!key}" ]] || { echo "::error::Missing $key"; exit 1; }
+          done
+          kubectl create namespace "$HELM_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+          umask 077
+          dir=$(mktemp -d)
+          trap 'find "$dir" -maxdepth 1 -type f -delete; rmdir "$dir"' EXIT
+          for key in DATABASE_URL OIDC_ISSUER OIDC_CLIENT_ID OIDC_CLIENT_SECRET OIDC_SUBJECT; do
+            printf '%s' "${!key}" > "$dir/$key"
+          done
+          kubectl -n "$HELM_NAMESPACE" create secret generic raventrace-api-secret \
+            --from-file="$dir" --dry-run=client -o yaml | kubectl apply --server-side -f -
+      - name: Deploy workload
+        run: |
+          helm upgrade --install "$HELM_RELEASE" "$HELM_CHART_PATH" \
+            --namespace "$HELM_NAMESPACE" --create-namespace \
+            --values "$HELM_VALUES_FILE" \
+            --set-string image.repository="$IMAGE",image.tag="$GITHUB_REF_NAME" \
+            --atomic --wait --timeout 5m

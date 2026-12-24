@@ -21,18 +21,7 @@ fn owner() -> Result<Option<Owner>, &'static str> {
     {
         return Ok(None);
     }
-    for value in [&origin, &issuer] {
-        let url = reqwest::Url::parse(value).map_err(|_| "Invalid OIDC URL")?;
-        if url.scheme() != "https"
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || (value == &origin && url.origin().ascii_serialization() != origin)
-        {
-            return Err("Expected HTTPS issuer and canonical HTTPS origin without trailing slash");
-        }
-    }
+    validate_urls(&origin, &issuer)?;
     Ok(Some(Owner {
         origin,
         issuer,
@@ -40,6 +29,24 @@ fn owner() -> Result<Option<Owner>, &'static str> {
         client_secret,
         subject,
     }))
+}
+
+fn validate_urls(origin: &str, issuer: &str) -> Result<(), &'static str> {
+    let site = reqwest::Url::parse(origin).map_err(|_| "Invalid PUBLIC_ORIGIN")?;
+    let local = site.scheme() == "http" && site.host_str() == Some("localhost");
+    if (!local && site.scheme() != "https") || site.origin().ascii_serialization() != origin {
+        return Err("Expected a canonical HTTPS origin or http://localhost with no trailing slash");
+    }
+    let url = reqwest::Url::parse(issuer).map_err(|_| "Invalid OIDC issuer")?;
+    if url.scheme() != "https"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("Expected an HTTPS issuer without credentials, query or fragment");
+    }
+    Ok(())
 }
 
 fn positive(key: &'static str, default: usize) -> Result<usize, &'static str> {
@@ -87,4 +94,21 @@ async fn main() -> Result<(), &'static str> {
     axum::serve(tcp, router(app))
         .await
         .map_err(|_| "Server failed")
+}
+
+#[test]
+fn local_browser_origin_never_relaxes_issuer_requirements() {
+    let issuer = "https://identity.example/realms/personal";
+    assert!(validate_urls("http://localhost:8081", issuer).is_ok());
+    assert!(validate_urls("https://usage.example", issuer).is_ok());
+    for origin in [
+        "http://usage.example",
+        "http://localhost.example:8081",
+        "http://localhost:8081/",
+        "http://user@localhost:8081",
+        "https://usage.example/path",
+    ] {
+        assert!(validate_urls(origin, issuer).is_err());
+    }
+    assert!(validate_urls("http://localhost:8081", "http://localhost:8081").is_err());
 }

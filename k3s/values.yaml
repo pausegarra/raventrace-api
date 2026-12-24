@@ -1,0 +1,32 @@
+appName: raventrace-api
+listeningPort: 8080
+image:
+  repository: ghcr.io/pausegarra/raventrace-api
+imagePullSecrets:
+  enabled: true
+  secrets: [ghcr-secret]
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 1
+    memory: 512Mi
+livenessProbe:
+  path: /health
+readinessProbe:
+  path: /health
+rollingUpdate:
+  enabled: true
+
+env:
+  - name: PUBLIC_ORIGIN
+    value: https://raventrace.pausegarra.com
+envFrom:
+  - secretRef:
+      name: raventrace-api-secret
+
+# The frontend proxies /auth and /api to this ClusterIP.
+ingress:
+  enabled: false

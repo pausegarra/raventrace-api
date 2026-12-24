@@ -67,6 +67,38 @@ fn single<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     values.next().is_none().then_some(value)
 }
 
+async fn authenticate(app: &App, h: &HeaderMap) -> Result<(Uuid, Vec<u8>), Error> {
+    let (scheme, token) = single(h, "authorization")
+        .and_then(|v| v.split_once(' '))
+        .ok_or(INVALID)?;
+    if !scheme.eq_ignore_ascii_case("bearer") || !token.starts_with("rvt_live_") {
+        return Err(INVALID);
+    }
+    let hash = digest(token);
+    let id: Uuid =
+        sqlx::query_scalar("SELECT id FROM devices WHERE token_hash=$1 AND revoked_at IS NULL")
+            .bind(&hash)
+            .fetch_optional(&app.db)
+            .await?
+            .ok_or(INVALID)?;
+    app.buckets.check(id, app.limits)?;
+    Ok((id, hash))
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Identity {
+    device_id: Uuid,
+}
+
+#[utoipa::path(get,path="/api/v1/collector/whoami",security(("device"=[])),
+    responses((status=200,body=Identity,description="Authenticated installation"),
+    (status=401,description="Invalid or revoked credential"),
+    (status=429,description="Retry later"),(status=503,description="Unavailable")))]
+pub async fn whoami(State(app): State<App>, headers: HeaderMap) -> Result<Json<Identity>, Error> {
+    let (device_id, _) = authenticate(&app, &headers).await?;
+    Ok(Json(Identity { device_id }))
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct Ack {
     accepted_all: bool,
@@ -82,21 +114,8 @@ pub struct Ack {
      (status=422,description="Invalid event"),(status=429,description="Retry later"),(status=503,description="Unavailable")))]
 pub async fn batch(State(app): State<App>, req: Request) -> Result<Json<Ack>, Error> {
     let h = req.headers();
-    let (scheme, token) = single(h, "authorization")
-        .and_then(|v| v.split_once(' '))
-        .ok_or(INVALID)?;
-    if !scheme.eq_ignore_ascii_case("bearer") || !token.starts_with("rvt_live_") {
-        return Err(INVALID);
-    }
-    let hash = digest(token);
-    let id: Uuid =
-        sqlx::query_scalar("SELECT id FROM devices WHERE token_hash=$1 AND revoked_at IS NULL")
-            .bind(&hash)
-            .fetch_optional(&app.db)
-            .await?
-            .ok_or(INVALID)?;
+    let (id, hash) = authenticate(&app, h).await?;
     let limits = app.limits;
-    app.buckets.check(id, limits)?;
     if !single(h, "content-type").is_some_and(|v| {
         v.split(';')
             .next()

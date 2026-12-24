@@ -2,6 +2,7 @@ pub mod auth;
 mod devices;
 mod ingest;
 mod protocol;
+mod usage;
 
 use axum::{
     Json, Router,
@@ -84,13 +85,16 @@ async fn health() -> StatusCode {
 }
 
 pub fn router(app: App) -> Router {
-    let management = devices::routes().route_layer(middleware::from_fn_with_state(
-        app.clone(),
-        auth::require_owner,
-    ));
+    let management = devices::routes()
+        .route("/api/v1/usage", get(usage::usage))
+        .route_layer(middleware::from_fn_with_state(
+            app.clone(),
+            auth::require_owner,
+        ));
     Router::new()
         .route("/health", get(health))
         .route("/api/v1/collector/events/batch", post(ingest::batch))
+        .route("/api/v1/collector/whoami", get(ingest::whoami))
         .merge(auth::routes())
         .merge(management)
         .layer(middleware::map_response(
@@ -124,7 +128,7 @@ impl Modify for Security {
     }
 }
 #[derive(OpenApi)]
-#[openapi(paths(health,ingest::batch),modifiers(&Security))]
+#[openapi(paths(health,ingest::batch,ingest::whoami,usage::usage),modifiers(&Security))]
 pub struct ApiDoc;
 pub fn openapi() -> utoipa::openapi::OpenApi {
     let mut doc = ApiDoc::openapi();

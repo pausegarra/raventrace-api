@@ -428,3 +428,102 @@ async fn reject_extra_device_fields(db: PgPool) {
     .0;
     assert_eq!((post.as_u16(), patch.as_u16()), (400, 400));
 }
+
+#[sqlx::test]
+async fn dashboard_is_owner_only_and_counts_shared_usage_once(db: PgPool) {
+    let (app, csrf) = logged_in(&db).await;
+    let url = "/api/v1/usage?days=7";
+    let mut ids = [Uuid::new_v4(), Uuid::new_v4()];
+    ids.sort();
+    for id in ids {
+        let token = create(&app, &csrf, id).await;
+        assert_eq!(
+            call(
+                &app,
+                Request::get(url)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .0,
+            401
+        );
+        let mut sample = event(id, 1);
+        sample["occurred_at"] = json!(chrono::Utc::now().to_rfc3339());
+        sample["model"] = json!("sample");
+        sample["cost_pico"] = json!(250000000000_i64);
+        sample["currency"] = json!("USD");
+        let mut old = event(id, 1);
+        old["event_id"] = json!("old");
+        old["occurred_at"] = json!("2000-01-01T00:00:00Z");
+        let mut unknown = sample.clone();
+        unknown["event_id"] = json!("unknown");
+        unknown["cost_pico"] = Value::Null;
+        let payload = batch(id, "dashboard", vec![sample, old, unknown]);
+        assert_eq!(call(&app, upload(&token, &payload, false)).await.0, 200);
+    }
+    let (status, result) = call(&app, owner_request("GET", url, &csrf, Value::Null)).await;
+    assert_eq!(status, 200);
+    assert_eq!(result["rows"].as_array().unwrap().len(), 1);
+    let row = &result["rows"][0];
+    assert_eq!(row["total"], "12");
+    assert_eq!(row["events"], 2);
+    assert_eq!(row["priced"], 1);
+    assert_eq!(row["cost_pico"], "250000000000");
+    assert_eq!(row["model"], "sample");
+    assert_eq!(row["device_id"], json!(ids[0]));
+    assert_eq!(
+        call(
+            &app,
+            owner_request("GET", "/api/v1/usage?days=366", &csrf, Value::Null)
+        )
+        .await
+        .0,
+        400
+    );
+}
+
+#[sqlx::test]
+async fn collector_identity_is_read_only_and_requires_the_device_token(db: PgPool) {
+    let (app, csrf) = logged_in(&db).await;
+    let id = Uuid::new_v4();
+    let token = create(&app, &csrf, id).await;
+    let path = "/api/v1/collector/whoami";
+    let identity = || {
+        Request::get(path)
+            .header("Authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        call(&app, owner_request("GET", path, &csrf, Value::Null))
+            .await
+            .0,
+        401
+    );
+    let (status, response) = call(&app, identity()).await;
+    assert_eq!(status, 200);
+    assert_eq!(response, json!({"device_id":id}));
+    assert!(
+        call(&app, owner_request("GET", DEVICES, &csrf, Value::Null))
+            .await
+            .1[0]["last_sync"]
+            .is_null()
+    );
+    assert_eq!(
+        call(
+            &app,
+            owner_request(
+                "POST",
+                &format!("{DEVICES}/{id}/revoke"),
+                &csrf,
+                Value::Null
+            )
+        )
+        .await
+        .0,
+        204
+    );
+    assert_eq!(call(&app, identity()).await.0, 401);
+}
